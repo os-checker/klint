@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def::{DefKind, Res};
-use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE};
+use rustc_hir::def_id::{CRATE_DEF_ID, CrateNum, DefId, LOCAL_CRATE};
 use rustc_hir::{Item, ItemKind, UseKind};
 use rustc_lint::{LateContext, LateLintPass, LintContext};
-use rustc_session::{declare_tool_lint, impl_lint_pass};
+use rustc_session::{StableCrateId, declare_tool_lint, impl_lint_pass};
 use rustc_span::{Symbol, sym};
 
 use crate::ctxt::AnalysisCtxt;
@@ -42,14 +42,20 @@ impl<'tcx> LateLintPass<'tcx> for NotUsingPrelude<'tcx> {
             return;
         }
 
-        let prelude = self.cx.prelude_def_ids();
+        let info = self.cx.prelude_def_ids();
+
+        // Skip the lint in prelude modules.
+        let current_mod = cx.tcx.parent_module(item.hir_id()).to_def_id();
+        if info.prelude_mod_id.contains_key(&current_mod) {
+            return;
+        }
+
         // A `use` may bring in things from multiple namespaces. To avoid false positives, we
         // only issue warnings if *all* items imported such way are already available through prelude.
-        if !path
-            .res
-            .present_items()
-            .all(|x| x.opt_def_id().is_some_and(|x| prelude.contains_key(&x)))
-        {
+        if !path.res.present_items().all(|x| {
+            x.opt_def_id()
+                .is_some_and(|x| info.prelude_items.contains_key(&x))
+        }) {
             return;
         }
 
@@ -61,8 +67,8 @@ impl<'tcx> LateLintPass<'tcx> for NotUsingPrelude<'tcx> {
         }
 
         let imported_def_id = path.res.present_items().next().unwrap().def_id();
-        let cnum = prelude.get(&imported_def_id).copied().unwrap();
-        let crate_name = self.cx.crate_name(cnum);
+        let cid = info.prelude_items.get(&imported_def_id).copied().unwrap();
+        let crate_name = self.cx.crate_name(cx.tcx.stable_crate_id_to_crate_num(cid));
 
         cx.emit_span_lint(
             NOT_USING_PRELUDE,
@@ -74,8 +80,8 @@ impl<'tcx> LateLintPass<'tcx> for NotUsingPrelude<'tcx> {
 
 memoize!(
     /// Collect all prelude def_ids visible from the current crate.
-    pub fn prelude_def_ids<'tcx>(cx: &AnalysisCtxt<'tcx>) -> Arc<FxHashMap<DefId, CrateNum>> {
-        let mut defs = FxHashMap::default();
+    pub fn prelude_def_ids<'tcx>(cx: &AnalysisCtxt<'tcx>) -> Arc<PreludeInfo> {
+        let mut prelude_info = PreludeInfo::default();
 
         for cnum in cx
             .crates(())
@@ -90,23 +96,59 @@ memoize!(
             //     continue;
             // }
 
-            // For all direct dependencies, check if `::prelude` is defined.
-            let Some(prelude) = cx.module_children(cnum.as_def_id()).iter().find(|c| {
-                c.ident.name == sym::prelude && matches!(c.res, Res::Def(DefKind::Mod, _))
-            }) else {
+            let crate_name = cx.crate_name(cnum);
+            if !(crate_name.as_str() == "ostd" || crate_name.as_str() == "kernel") {
                 continue;
-            };
-            let prelude = prelude.res.def_id();
+            }
 
-            // Obtain all public items in the prelude.
-            defs.extend(
-                cx.module_children(prelude)
-                    .iter()
-                    .filter(|c| c.vis.is_public())
-                    .map(|c| (c.res.def_id(), cnum)),
-            );
+            // For all direct dependencies, check if `::prelude` is defined.
+            prelude_info.add(cx, cnum);
         }
 
-        Arc::new(defs)
+        prelude_info.add(cx, LOCAL_CRATE);
+
+        Arc::new(prelude_info)
     }
 );
+
+#[derive(Default)]
+pub struct PreludeInfo {
+    prelude_items: FxHashMap<DefId, StableCrateId>,
+    prelude_mod_id: FxHashMap<DefId, StableCrateId>,
+}
+
+impl PreludeInfo {
+    fn add(&mut self, cx: &AnalysisCtxt, cnum: CrateNum) {
+        let is_local = cnum == LOCAL_CRATE;
+
+        let root_mods = if is_local {
+            cx.module_children_local(CRATE_DEF_ID)
+        } else {
+            cx.module_children(cnum.as_def_id())
+        };
+        let Some(prelude) = root_mods
+            .iter()
+            .find(|c| c.ident.name == sym::prelude && matches!(c.res, Res::Def(DefKind::Mod, _)))
+        else {
+            return;
+        };
+        let prelude = prelude.res.def_id();
+
+        let stable_crate_id = cx.stable_crate_id(cnum);
+        self.prelude_mod_id.insert(prelude, stable_crate_id);
+
+        // Obtain all public items in the prelude.
+        let prelude_mod = if is_local {
+            cx.module_children_local(prelude.as_local().unwrap())
+        } else {
+            cx.module_children(prelude)
+        };
+
+        self.prelude_items.extend(
+            prelude_mod
+                .iter()
+                .filter(|c| c.vis.is_public())
+                .map(|c| (c.res.def_id(), stable_crate_id)),
+        );
+    }
+}
